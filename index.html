@@ -1984,8 +1984,21 @@ async function handleAction(action, data){
       const list = Object.values(users||{}).sort((a,b)=> String(a.name||'').localeCompare(String(b.name||''),'ar'));
       const safe = v => { v = String(v==null?'':v); return /^[=+\-@\t\r]/.test(v) ? "'"+v : v; };   // stops spreadsheet formulas in names
       const q = v => '"' + String(v).replace(/"/g,'""') + '"';
-      const rows = [['الاسم','رقم الموبايل','عدد الفاوتشرز','رصيد الدولار (SEF)']];
-      list.forEach(u=> rows.push([ safe(u.name), '="'+String(u.phone||'')+'"', activeVouchers(u).length, Number(u.sefBalance)||0 ]));
+      /* Denominations: dollar notes exactly as the wallet shows them (50/30/20/10 + change), vouchers grouped by value. */
+      const group = arr => { const c = {}; arr.forEach(v=> c[v] = (c[v]||0) + 1); return Object.keys(c).map(Number).sort((a,b)=>a-b).map(v=> v+'×'+c[v]); };
+      const dollarKinds = bal => {
+        bal = Math.max(0, Math.floor(Number(bal)||0));
+        const notes = sefNotes(bal), change = bal - notes.reduce((a,b)=>a+b,0);
+        const c = {}; notes.forEach(v=> c[v] = (c[v]||0) + 1);
+        const parts = Object.keys(c).map(Number).sort((a,b)=>b-a).map(v=> v+'×'+c[v]);
+        if(change) parts.push('فكة '+change);
+        return parts.join(' ، ');
+      };
+      const rows = [['الاسم','رقم الموبايل','رصيد الدولار (SEF)','فئات الدولارات','عدد الفاوتشرز','فئات الفاوتشرز (EGP)']];
+      list.forEach(u=>{
+        const vs = activeVouchers(u);
+        rows.push([ safe(u.name), '="'+String(u.phone||'')+'"', Number(u.sefBalance)||0, dollarKinds(u.sefBalance), vs.length, group(vs.map(v=>Number(v.amount)||0)).join(' ، ') ]);
+      });
       const csv = rows.map(r=>r.map(q).join(',')).join('\r\n');
       const blob = new Blob(['\uFEFF'+csv], {type:'text/csv;charset=utf-8;'});
       const url = URL.createObjectURL(blob);
