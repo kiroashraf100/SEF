@@ -1299,7 +1299,10 @@ function adminUsers(){
   const all = Object.values(DB.users);
   const filtered = q ? all.filter(u=> u.phone.includes(q) || u.name.includes(q)) : all.sort((a,b)=> (b.sefBalance||0)-(a.sefBalance||0) || a.name.localeCompare(b.name,'ar'));
   return `
-    <div class="muted" style="margin:10px 2px 0">${all.length} عضو</div>
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; margin:10px 2px 0;">
+      <div class="muted">${all.length} عضو</div>
+      <button class="btn btn-outline btn-sm" data-action="exportMembersCsv">⬇ نسخة احتياطية CSV</button>
+    </div>
     <input type="text" id="inp-search-user" placeholder="ابحث برقم الموبايل أو الاسم..." value="${state.searchPhone}" class="mt8"/>
     ${state.searchedUser ? adminUserProfile(state.searchedUser) : `
       <div class="card">
@@ -1975,6 +1978,22 @@ async function handleAction(action, data){
       break;
     }
 
+    case 'exportMembersCsv': {
+      /* Backup: name, phone, number of vouchers, SEF dollars. Reads the latest data from Firebase first. */
+      const users = await sGet('sef:users', DB.users);
+      const list = Object.values(users||{}).sort((a,b)=> String(a.name||'').localeCompare(String(b.name||''),'ar'));
+      const safe = v => { v = String(v==null?'':v); return /^[=+\-@\t\r]/.test(v) ? "'"+v : v; };   // stops spreadsheet formulas in names
+      const q = v => '"' + String(v).replace(/"/g,'""') + '"';
+      const rows = [['الاسم','رقم الموبايل','عدد الفاوتشرز','رصيد الدولار (SEF)']];
+      list.forEach(u=> rows.push([ safe(u.name), '="'+String(u.phone||'')+'"', activeVouchers(u).length, Number(u.sefBalance)||0 ]));
+      const csv = rows.map(r=>r.map(q).join(',')).join('\r\n');
+      const blob = new Blob(['\uFEFF'+csv], {type:'text/csv;charset=utf-8;'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = 'sef_members_backup_'+todayStr()+'.csv'; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=>URL.revokeObjectURL(url), 2000);
+      toast('تم تنزيل النسخة الاحتياطية ('+list.length+' عضو)');
+      break;
+    }
     case 'exportCsv': {
       const rows = [['Name','Phone','Meeting','Date','Time','SEF','Status']];
       DB.attendance.forEach(a=> rows.push([a.name,a.phone,a.meetingName,a.date,a.time,a.sef,a.status]));
