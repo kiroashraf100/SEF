@@ -786,6 +786,12 @@ function checkQrCode(){
   state.qrNotice = !m ? {kind:'unknown'} : {kind: m.date < t ? 'expired' : 'early', date: m.date};
   clearUrlMeetingCode();
 }
+/* Self check-in is allowed only through today's meeting QR (?m=CODE). */
+function scannedMeeting(){
+  if(!state.urlMeetingCode) return null;
+  const t = todayStr();
+  return Object.values(DB.meetings).find(m => m.date === t && String(m.code).toUpperCase() === state.urlMeetingCode) || null;
+}
 function targetMeeting(){
   const today = todaysMeeting();
   if(today) return today;
@@ -1036,9 +1042,10 @@ async function doCheckInInner(){
     state.flow = 'landing'; render();
     return;
   }
-  const meeting = targetMeeting();
+  DB.meetings = await sGet('sef:meetings', DB.meetings);
+  const meeting = scannedMeeting();
   if(!meeting){
-    toast('لا يوجد اجتماع مفتوح دلوقتي، تواصل مع الإدارة');
+    toast('امسح الـ QR بتاع الاجتماع من جوه الكنيسة عشان حضورك يتسجّل.');
     state.flow = 'landing'; render();
     return;
   }
@@ -1120,7 +1127,7 @@ function landingScreen(){
         <div class="blob blob1"></div><div class="blob blob2"></div>
         <img src="data:image/png;base64,${LOGO_B64}" class="landing-logo" id="brand-logo-hit" alt="SEF"/>
         <h1 class="landing-title">أهلاً بيك في SEF</h1>
-        <p class="landing-sub">${scanned ? 'تمام، الـQR اتقرا ✅ سجّل حضورك يوم الخميس' : 'سجّل عضويتك في أي يوم، وسجّل حضورك يوم الخميس ✨'}</p>
+        <p class="landing-sub">${scanned ? 'تمام، الـQR اتقرا ✅ سجّل حضورك يوم الخميس' : 'سجّل عضويتك في أي يوم، وسجّل حضورك يوم الخميس بمسح QR الاجتماع ✨'}</p>
       </div>
 
       <section class="thursday-verse tilt-card fade-in" aria-label="آية الخميس">
@@ -1130,7 +1137,7 @@ function landingScreen(){
       </section>
 
       ${state.qrNotice ? `<div class="hint-box" style="background:rgba(242,193,78,.12);border-color:rgba(242,193,78,.35);color:#FFE7A1;text-align:center;margin-top:14px;">${
-        state.qrNotice.kind==='expired' ? 'الـ QR ده كان خاص باجتماع يوم '+escapeHtml(state.qrNotice.date)+' وانتهى، ومبقاش بيسجّل حضور. استخدم QR النهارده أو سجّل بالدخول.'
+        state.qrNotice.kind==='expired' ? 'الـ QR ده كان خاص باجتماع يوم '+escapeHtml(state.qrNotice.date)+' وانتهى، ومبقاش بيسجّل حضور. استخدم QR النهارده '
         : state.qrNotice.kind==='early' ? 'الـ QR ده خاص باجتماع يوم '+escapeHtml(state.qrNotice.date)+' ومش هيشتغل غير في اليوم ده.'
         : 'الـ QR ده مش صالح.'}</div>` : ''}
 
@@ -1148,10 +1155,10 @@ function landingScreen(){
           const du = DB.users[state.deviceUser];
           return `
           <div class="landing-actions fade-in">
-            <button class="btn btn-primary btn-lg tilt-card" data-action="deviceCheckIn">
+            ${scannedMeeting() ? `<button class="btn btn-primary btn-lg tilt-card" data-action="deviceCheckIn">
               <span class="btn-emoji">✅</span>
               <span class="btn-text-wrap"><b>سجّل حضور ${escapeHtml(String(du.name||'').split(' ')[0])}</b><small>الجهاز ده فاكرك، من غير باسورد</small></span>
-            </button>
+            </button>` : `<div class="hint-box" style="text-align:center;">📷 امسح الـ QR بتاع الاجتماع من جوه الكنيسة عشان حضورك يتسجّل.</div>`}
             <button class="btn btn-accent btn-lg tilt-card" data-action="notMe">
               <span class="btn-emoji">🔁</span>
               <span class="btn-text-wrap"><b>مش أنا</b><small>سجّل بحساب تاني على الجهاز ده</small></span>
@@ -1166,7 +1173,7 @@ function landingScreen(){
           </button>
           <button class="btn btn-accent btn-lg tilt-card" data-action="goReturningPhone">
             <span class="btn-emoji">👋</span>
-            <span class="btn-text-wrap"><b>أنا مسجّل بالفعل</b><small>تسجيل الحضور متاح يوم الخميس فقط</small></span>
+            <span class="btn-text-wrap"><b>أنا مسجّل بالفعل</b><small>الحضور بيتسجّل بمسح QR الاجتماع</small></span>
           </button>
         </div>`;
       })()}
@@ -1908,8 +1915,8 @@ async function handleAction(action, data){
       await updateUsers(us=>{ if(!us[phone]) us[phone] = { name, phone, sefBalance:0, vouchers:[], createdAt:new Date().toISOString(), walletPassHash:hash, walletPassChangedAt:new Date().toISOString() }; });
       state.phone = phone; state.name = name; state.walletPhone = phone;
       await rememberDevice(phone);
-      if(isThursday()){ state.flow = 'processing'; render(); await doCheckIn(); }
-      else { state.walletVerified = true; state.view = 'wallet'; state.flow = 'landing'; toast('تم إنشاء عضويتك بنجاح. تسجيل الحضور متاح يوم الخميس فقط.'); render(); }
+      if(isThursday() && scannedMeeting()){ state.flow = 'processing'; render(); await doCheckIn(); }
+      else { state.walletVerified = true; state.view = 'wallet'; state.flow = 'landing'; toast('تم إنشاء عضويتك بنجاح. الحضور بيتسجّل بس لما تمسح QR الاجتماع يوم الخميس.'); render(); }
       break;
     }
     case 'submitReturningPhone': {
