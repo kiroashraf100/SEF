@@ -466,13 +466,18 @@ async function sGet(key, fallback){
   }catch(e){ console.error('firebase get error', key, e); return fallback; }
 }
 async function sSet(key, value){
-  try{
-    const r = await fetch(FIREBASE_URL + '/' + key + '.json', {
-      method:'PUT', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify(JSON.stringify(value))
-    });
-    if(!r.ok) console.error('firebase set failed', key, r.status);
-  }catch(e){ console.error('firebase set error', key, e); }
+  for(let i = 0; i < 3; i++){
+    try{
+      const r = await fetch(FIREBASE_URL + '/' + key + '.json', {
+        method:'PUT', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify(JSON.stringify(value))
+      });
+      if(r.ok) return true;
+      console.error('firebase set failed', key, r.status);
+    }catch(e){ console.error('firebase set error', key, e); }
+    await new Promise(res=>setTimeout(res, 300 + Math.random()*500));
+  }
+  return false;
 }
 
 /* ============================= LOCAL STORAGE FALLBACK ============================= */
@@ -613,6 +618,8 @@ const WALLET_ART = {
 };
 function sefNotes(balance){
   let remaining=Math.max(0,Math.floor(Number(balance)||0)), out=[];
+  // A balance made only of 20s (one 20 per attendance) is shown as 20-SEF notes: 40 = 20+20, not 30+10.
+  if(remaining > 0 && remaining % 20 === 0) return Array(remaining / 20).fill(20);
   [50,30,20,10].forEach(v=>{const n=Math.floor(remaining/v); for(let i=0;i<n;i++)out.push(v); remaining-=n*v;});
   return out;
 }
@@ -1026,7 +1033,119 @@ async function performCheckIn(meeting){
     return { error:'already', message:'لقد سجّلت حضورك بالفعل لهذا الاجتماع 👀' };
   } else { DB.attendance = after; }
 
+  verifyCheckin(phone, record, txn, sef);   // runs in the background while the success screen is shown
   return { ok:true, record, sef, status, exceptionApplied, balance:u2.sefBalance, name:u2.name, time:record.time };
+}
+
+/* Many people check in at the same moment and every save rewrites a whole list, so one save can wipe another.
+   A few seconds later we look again and put back anything of ours that was wiped:
+   the attendance record, the transaction, and the SEF credit (only when exactly our credit is the missing part). */
+async function verifyCheckin(phone, record, txn, sef){
+  for(const wait of [2500, 7000]){
+    await new Promise(r=>setTimeout(r, wait + Math.random()*2000));
+    try{
+      const att = await sGet('sef:attendance', null), tx = await sGet('sef:transactions', null);
+      if(!Array.isArray(att) || !Array.isArray(tx)) continue;
+      if(!att.some(a=>a.id === record.id) && !att.some(a=>a.phone === phone && a.date === record.date)){ att.push(record); await sSet('sef:attendance', att); }
+      if(!tx.some(t=>t.id === txn.id)){ tx.push(txn); await sSet('sef:transactions', tx); }
+      const users = await sGet('sef:users', null);
+      if(!users || !users[phone]) continue;
+      const sum = tx.filter(t=>t.phone === phone).reduce((a,t)=> a + (Number(t.amount)||0), 0);
+      const have = Number(users[phone].sefBalance) || 0;
+      if(sef > 0 && sum - have === sef){ users[phone].sefBalance = sum; await sSet('sef:users', users); }
+    }catch(e){ console.warn('verifyCheckin failed', e); }
+  }
+}
+
+/* ---------- Admin: find and repair check-ins whose transaction or balance was lost ---------- */
+function auditBalances(){
+  const att = DB.attendance || [], tx = DB.transactions || [], users = DB.users || {};
+  const attTx = tx.filter(t=>t.type === 'attendance');
+  const txByKey = new Map();
+  attTx.forEach(t=>{ const k = t.phone + '|' + t.date; if(!txByKey.has(k)) txByKey.set(k, []); txByKey.get(k).push(t); });
+  const attKeys = new Set(att.map(a=> a.phone + '|' + a.date));
+  const missingTx = att.filter(a=> a.source !== 'manual' && Number(a.sef) > 0 && !(txByKey.get(a.phone + '|' + a.date) || []).some(t=> Number(t.amount) === Number(a.sef)));
+  const missingAtt = attTx.filter(t=> !attKeys.has(t.phone + '|' + t.date));
+  const sum = {}, add = {};
+  tx.forEach(t=>{ sum[t.phone] = (sum[t.phone]||0) + (Number(t.amount)||0); });
+  missingTx.forEach(a=>{ add[a.phone] = (add[a.phone]||0) + (Number(a.sef)||0); });
+  const lost = [], over = [];
+  Object.values(users).forEach(u=>{
+    const stored = Number(u.sefBalance) || 0, expected = (sum[u.phone]||0) + (add[u.phone]||0);
+    if(expected > stored) lost.push({phone:u.phone, name:u.name, stored, expected, diff:expected-stored});
+    else if(expected < stored) over.push({phone:u.phone, name:u.name, stored, expected, diff:expected-stored});
+  });
+  lost.sort((a,b)=> b.diff - a.diff);
+  const byKey = new Map();
+  att.filter(a=> a.source !== 'manual').forEach(a=>{ const k = a.phone + '|' + a.date; if(!byKey.has(k)) byKey.set(k, []); byKey.get(k).push(a); });
+  const dups = [];
+  byKey.forEach(list=>{ if(list.length > 1){
+    list.sort((x,y)=> String(x.createdAt).localeCompare(String(y.createdAt)) || String(x.id).localeCompare(String(y.id)));
+    dups.push({ keep:list[0], extra:list.slice(1), name:list[0].name, phone:list[0].phone, date:list[0].date });
+  } });
+  const lastDate = att.reduce((m,a)=> a.date > m ? a.date : m, '');
+  const lastRecs = att.filter(a=> a.date === lastDate);
+  const lostPhones = new Set(lost.map(r=>r.phone));
+  const last = { date:lastDate, total:lastRecs.length, noTx: missingTx.filter(a=>a.date===lastDate).length, lostBalance: lastRecs.filter(a=>lostPhones.has(a.phone)).length };
+  return { missingTx, missingAtt, lost, over, dups, last, at:new Date().toISOString() };
+}
+function auditCard(){
+  const a = state.audit;
+  const head = `<div class="section-title" style="margin-top:0;">🛠 فحص وإصلاح الأرصدة</div>
+    <p class="muted" style="line-height:1.8;">بيدوّر على حضور اتسجّل بس رصيده أو معاملته ضاعت (بسبب تسجيل ناس كتير في نفس اللحظة). بيعرض لك النتيجة الأول، ومفيش حاجة بتتغيّر غير لما تضغط "تنفيذ الإصلاح".</p>
+    <button class="btn btn-accent" data-action="auditBalances">🔍 افحص دلوقتي</button>`;
+  if(!a) return `<div class="card mt8">${head}</div>`;
+  const row = (r, ch)=> `<label style="display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid rgba(255,255,255,.08);">
+      ${ch ? `<input type="checkbox" class="audit-pick" value="${escapeHtml(r.phone)}" checked/>` : ''}
+      <span style="flex:1;"><b>${escapeHtml(r.name||'')}</b><br><span class="muted" dir="ltr">${escapeHtml(r.phone)}</span></span>
+      <span style="text-align:left;"><b style="color:var(--gold)">${r.stored} ← ${r.expected}</b><br><span class="muted">${r.diff>0?'+':''}${r.diff}</span></span></label>`;
+  return `<div class="card mt8">${head}
+    <div style="margin-top:14px;line-height:2;">
+      <div>📅 حضور آخر اجتماع (${a.last.date||'—'}): <b>${a.last.total}</b> — منهم رصيدهم ناقص: <b>${a.last.lostBalance}</b> · من غير معاملة: <b>${a.last.noTx}</b></div>
+      <div>👥 حضور مكرر (نفس العضو ونفس اليوم): <b>${a.dups.length}</b></div>
+      <div>✅ أعضاء رصيدهم ناقص: <b>${a.lost.length}</b></div>
+      <div>🧾 حضور من غير معاملة: <b>${a.missingTx.length}</b></div>
+      <div>📋 معاملة حضور من غير سجل حضور: <b>${a.missingAtt.length}</b></div>
+      <div>⚠️ أعضاء رصيدهم أعلى من معاملاتهم (للمراجعة بس، مش هيتغيّروا): <b>${a.over.length}</b></div>
+    </div>
+    ${a.dups.length ? `<div class="section-title">حضور مكرر (هيتحذف التكرار ويتساب الأقدم)</div>${a.dups.slice(0,40).map(d=>`<div style="padding:8px 0;border-top:1px solid rgba(255,255,255,.08);"><b>${escapeHtml(d.name||'')}</b> <span class="muted" dir="ltr">${escapeHtml(d.phone)}</span> · ${escapeHtml(d.date)} · <b>${d.extra.length+1}</b> مرات</div>`).join('')}` : ''}
+    ${a.lost.length ? `<div class="section-title">الرصيد الحالي ← الرصيد الصحيح</div>${a.lost.map(r=>row(r,true)).join('')}
+      <button class="btn btn-primary mt12" data-action="applyAudit">⚙️ تنفيذ الإصلاح للمحدَّدين</button>` : (a.missingTx.length||a.missingAtt.length||a.dups.length ? `<button class="btn btn-primary mt12" data-action="applyAudit">⚙️ تنفيذ الإصلاح</button>` : '<p class="muted mt12">مفيش حاجة محتاجة إصلاح ✅</p>')}
+    ${a.over.length ? `<div class="section-title">للمراجعة (رصيد أعلى من المعاملات)</div>${a.over.slice(0,40).map(r=>row(r,false)).join('')}` : ''}
+  </div>`;
+}
+async function applyAudit(){
+  await refreshCore();
+  const a0 = auditBalances();
+  let removedDup = 0;
+  a0.dups.forEach(d=>{
+    const ids = new Set(d.extra.map(x=>x.id));
+    DB.attendance = DB.attendance.filter(x=> !ids.has(x.id));
+    removedDup += d.extra.length;
+    const same = DB.transactions.filter(t=> t.type === 'attendance' && t.phone === d.phone && t.date === d.date);
+    for(let i = 1; i < same.length; i++){      // more attendance credits than attendance records: take the surplus back
+      DB.transactions = DB.transactions.filter(t=> t.id !== same[i].id);
+      if(DB.users[d.phone]) DB.users[d.phone].sefBalance = Math.max(0, (DB.users[d.phone].sefBalance||0) - (Number(same[i].amount)||0));
+    }
+  });
+  const a = auditBalances();
+  const picked = new Set(Array.from(document.querySelectorAll('.audit-pick:checked')).map(x=>x.value));
+  const now = new Date().toISOString();
+  a.missingTx.forEach(r=>{
+    DB.transactions.push({ id: uid('txn'), phone: r.phone, amount: Number(r.sef), type:'attendance', meeting: r.meetingName, date: r.date, createdBy:'repair', createdAt: now,
+      description: (r.exceptionApplied ? 'حضور مع استثناء: ' + (r.note||'') : 'حضور اجتماع') + ' (مُسترجَع)' });
+  });
+  a.missingAtt.forEach(t=>{
+    const m = Object.values(DB.meetings||{}).find(x=> x.date === t.date && x.name === t.meeting) || Object.values(DB.meetings||{}).find(x=> x.date === t.date);
+    DB.attendance.push({ id: uid('att'), meetingId: m ? m.id : '', meetingName: t.meeting, phone: t.phone, name: (DB.users[t.phone]||{}).name || '', date: t.date, time:'—',
+      sef: Number(t.amount)||0, status: /استثناء/.test(t.description||'') ? 'Exception' : 'On Time', exceptionApplied: /استثناء/.test(t.description||''), note:'', createdAt: now, source:'repair' });
+  });
+  let fixed = 0;
+  a.lost.forEach(r=>{ if(picked.has(r.phone) && DB.users[r.phone]){ DB.users[r.phone].sefBalance = r.expected; fixed++; } });
+  const ok1 = await sSet('sef:attendance', DB.attendance), ok2 = await sSet('sef:transactions', DB.transactions), ok3 = await sSet('sef:users', DB.users);
+  state.audit = auditBalances();
+  toast(ok1 && ok2 && ok3 ? ('تم الإصلاح ✅ (' + fixed + ' رصيد' + (removedDup ? '، ' + removedDup + ' تكرار اتشال' : '') + ')') : 'حصلت مشكلة في الحفظ، افحص وجرّب تاني');
+  render();
 }
 
 /* Looks up today's/scanned meeting and performs the check-in immediately —
@@ -1502,6 +1621,7 @@ function adminUserProfile(phone){
         <button class="btn btn-outline btn-sm" data-action="editUser" data-phone="${phone}">✎ تعديل البيانات</button>
         <button class="btn btn-outline btn-sm" data-action="resetWalletPass" data-phone="${phone}">🔒 إعادة الباسورد${u.walletPassHash?'':' (افتراضي بالفعل)'}</button>
         <button class="btn btn-outline btn-sm" data-action="addManualAttendance" data-phone="${phone}">+ حضور يدوي</button>
+        <button class="btn btn-outline btn-sm" data-action="addSefDollars" data-phone="${phone}">💰 إضافة دولارات</button>
         <button class="btn btn-outline btn-sm" data-action="openExceptionForm" data-phone="${phone}">⭐ إضافة استثناء</button>
         <button class="btn btn-accent btn-sm" data-action="addVoucher" data-phone="${phone}">🎁 إضافة Gift Voucher</button>
       </div>
@@ -1609,6 +1729,7 @@ function adminAttendance(){
 
 function adminSettings(){
   return `
+    ${auditCard()}
     <div class="card mt8">
       <div class="section-title" style="margin-top:0;">🔑 تغيير بيانات دخول الأدمن</div>
       <label>اسم المستخدم الجديد</label>
@@ -1738,6 +1859,21 @@ function voucherFormModal(phone){
   return `<div class="modal-bg" data-action="closeModalBg"><div class="modal" onclick="event.stopPropagation()"><div class="modal-head"><h3>إضافة Gift Voucher</h3><div class="close-x" data-action="closeModal">✕</div></div><p class="muted">إضافة فاوتشر مستقل للمستخدم: ${escapeHtml(user?.name||'')}</p><label>فئة الفاوتشر</label><select id="vf-amount"><option value="50">50 EGP</option><option value="75">75 EGP</option><option value="100">100 EGP</option></select><button class="btn btn-primary mt12" data-action="saveVoucher" data-phone="${phone}">إضافة الفاوتشر</button></div></div>`;
 }
 
+function sefDollarsModal(phone){
+  const u = DB.users[phone] || {};
+  return `
+  <div class="modal-bg" data-action="closeModalBg">
+  <div class="modal" onclick="event.stopPropagation()">
+    <div class="modal-head"><h3>💰 إضافة دولارات SEF</h3><div class="close-x" data-action="closeModal">✕</div></div>
+    <p class="muted" style="margin:0 0 6px;">${escapeHtml(u.name||'')} · الرصيد الحالي: <b>${Number(u.sefBalance)||0} SEF</b></p>
+    <p class="muted" style="margin:0 0 10px;">إضافة رصيد مباشر لمحفظة العضو، من غير حضور ومن غير استثناء.</p>
+    <label>المبلغ (SEF)</label>
+    <input type="number" id="sd-amount" min="1" max="10000" step="1" inputmode="numeric" placeholder="مثال: 50" dir="ltr" style="text-align:right"/>
+    <label>السبب (اختياري)</label>
+    <input type="text" id="sd-reason" placeholder="مثال: مكافأة / تعويض / مسابقة" maxlength="80"/>
+    <button class="btn btn-primary mt12" data-action="saveSefDollars" data-phone="${phone}">إضافة</button>
+  </div></div>`;
+}
 function manualAttendanceModal(phone){
   const meetings = Object.values(DB.meetings).sort((a,b)=> new Date(b.date)-new Date(a.date));
   return `
@@ -2084,6 +2220,8 @@ async function handleAction(action, data){
       toast('تم الحفظ بنجاح');
       break;
     }
+    case 'auditBalances': await refreshCore(); state.audit = auditBalances(); render(); break;
+    case 'applyAudit': await applyAudit(); break;
     case 'adminTab': state.adminTab = data.tab; state.searchedUser=null; if(data.tab==='live' || data.tab==='pay') await refreshCore(); render(); break;
     case 'filterAttendance': state.attendanceFilter = data.f; render(); break;
 
@@ -2154,6 +2292,23 @@ async function handleAction(action, data){
       DB.users[phone] = { ...(DB.users[phone]||{sefBalance:0,vouchers:[],createdAt:new Date().toISOString()}), name, phone };
       await sSet('sef:users', DB.users);
       closeModal(); toast('تم الحفظ'); render();
+      break;
+    }
+    case 'addSefDollars': state.modal = sefDollarsModal(data.phone); render(); break;
+    case 'saveSefDollars': {
+      const phone = data.phone;
+      const amount = Math.floor(Number(val('sd-amount')));
+      if(!(amount >= 1) || amount > 10000){ toast('اكتب مبلغ صحيح من 1 لـ 10000'); return; }
+      const reason = val('sd-reason').trim().slice(0, 80);
+      await refreshCore();                      // always work on the latest balance and transactions
+      if(!DB.users[phone]){ toast('العضو مش موجود'); return; }
+      const txn = { id: uid('txn'), phone, amount, type:'adjust', meeting:'', date: todayStr(), createdBy: DB.admin.username, createdAt: new Date().toISOString(),
+        description: 'إضافة دولارات من الإدارة' + (reason ? ': ' + reason : '') };
+      DB.transactions.push(txn);
+      const okT = await sSet('sef:transactions', DB.transactions);
+      DB.users[phone].sefBalance = (DB.users[phone].sefBalance||0) + amount;
+      const okU = await sSet('sef:users', DB.users);
+      closeModal(); toast(okT && okU ? ('تمت إضافة ' + amount + ' SEF ✅') : 'حصلت مشكلة في الحفظ، اتأكد من الرصيد وجرّب تاني'); render();
       break;
     }
     case 'addManualAttendance': state.modal = manualAttendanceModal(data.phone); render(); break;
