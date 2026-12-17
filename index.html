@@ -1485,7 +1485,9 @@ function adminLive(){
   const recs = DB.attendance.filter(a=>a.meetingId===m.id);
   const onTime = recs.filter(r=>r.status==='On Time').length;
   const late = recs.filter(r=>r.status==='Late').length;
-  const exc = recs.filter(r=>r.status==='Exception').length;
+  const excPhones = new Set(recs.filter(r=>r.status==='Exception').map(r=>r.phone));
+  DB.exceptions.forEach(e=>{ if(e.active && e.scope==='single' && e.meetingId===m.id) excPhones.add(e.phone); });
+  const exc = excPhones.size;
   const total = recs.length;
   const byMinute = {};
   recs.forEach(r=>{ byMinute[r.time] = (byMinute[r.time]||0)+1; });
@@ -2349,6 +2351,7 @@ async function handleAction(action, data){
       const rawAmt = String(val('ex-sefamount')).trim();
       if(rawAmt==='' || isNaN(Number(rawAmt)) || Number(rawAmt) < 0){ toast('اكتب عدد SEF Dollars للاستثناء'); break; }
       if(!phone || !DB.users[phone]){ toast('اختار العضو الأول'); break; }
+      if(scope==='single' && DB.exceptions.some(e=>e.active && e.phone===phone && e.scope==='single' && e.meetingId===meetingId)){ toast('العضو ده عنده استثناء فعّال لنفس الاجتماع — احذف القديم الأول'); break; }
       const sefMode = 'custom';
       const sefAmount = Number(rawAmt);
       const ex = { id: uid('exc'), phone, name: DB.users[phone]?.name, reason: val('ex-reason')||'—', scope, meetingId, validUntilDate,
