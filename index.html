@@ -886,13 +886,25 @@ function statusForMinutesLate(minutesLate, meeting){
   return minutesLate > win ? 'Absent/Late' : 'Late';
 }
 
+/* The date of the meeting an exception belongs to. If that meeting record is gone (e.g. two devices created
+   the same Thursday meeting at once and one overwrote the other), fall back to the date of its wallet credit. */
+function exMeetingDate(ex){
+  const m = ex.meetingId ? DB.meetings[ex.meetingId] : null;
+  if(m) return m.date;
+  const t = DB.transactions.find(t=>t.exceptionId===ex.id);
+  return t ? t.date : '';
+}
+/* Attendance of a meeting: by id, or by date when the record points to a meeting id that no longer exists. */
+function meetingRecs(m){
+  return DB.attendance.filter(a=> a.meetingId===m.id || (a.date===m.date && !DB.meetings[a.meetingId]));
+}
 function findActiveExceptionFor(phone, meeting){
   const now = new Date();
   const list = DB.exceptions.filter(e => e.active && e.phone === phone);
   for(const ex of list){
     let applies = false;
     if(ex.scope === 'permanent') applies = true;
-    else if(ex.scope === 'single') applies = ex.meetingId === meeting.id;
+    else if(ex.scope === 'single') applies = ex.meetingId === meeting.id || (!DB.meetings[ex.meetingId] && exMeetingDate(ex) === meeting.date);
     else if(ex.scope === 'multiple') applies = meeting.date <= ex.validUntilDate;
     if(applies) return ex;
   }
@@ -928,7 +940,7 @@ async function creditPendingExceptions(){
   for(const ex of DB.exceptions){
     if(!ex.active || ex.credited || ex.scope!=='single' || exceptionFixedAmount(ex)<=0) continue;
     // already paid through an attendance record made under this exception
-    const paid = DB.attendance.some(a=>a.phone===ex.phone && a.meetingId===ex.meetingId && a.status==='Exception');
+    const paid = DB.attendance.some(a=>a.phone===ex.phone && (a.meetingId===ex.meetingId || a.date===exMeetingDate(ex)) && a.status==='Exception');
     if(paid){ ex.credited=true; changed=true; continue; }
     if(await creditException(ex)) changed=true;
   }
@@ -1482,11 +1494,11 @@ function currentMeeting(){
 function adminLive(){
   const m = currentMeeting();
   if(!m) return `<div class="empty">لا يوجد اجتماعات بعد</div>`;
-  const recs = DB.attendance.filter(a=>a.meetingId===m.id);
+  const recs = meetingRecs(m);
   const onTime = recs.filter(r=>r.status==='On Time').length;
   const late = recs.filter(r=>r.status==='Late').length;
   const excPhones = new Set(recs.filter(r=>r.status==='Exception').map(r=>r.phone));
-  DB.exceptions.forEach(e=>{ if(e.active && e.scope==='single' && e.meetingId===m.id) excPhones.add(e.phone); });
+  DB.exceptions.forEach(e=>{ if(e.active && e.scope==='single' && (e.meetingId===m.id || exMeetingDate(e)===m.date)) excPhones.add(e.phone); });
   const exc = excPhones.size;
   const total = recs.length;
   const byMinute = {};
